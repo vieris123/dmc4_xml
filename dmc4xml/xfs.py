@@ -213,6 +213,101 @@ def write(xfs):
     return bytes(out)
 
 
+# ---- properties by name: adding a class's extra properties (e.g. dmc4_hook's mHk* settings on rCnsChain) ----------
+# The game's MtSerializer looks file properties up by name and type and skips the ones its class doesn't have, so a
+# file may carry extra ones. These helpers add, change and drop them without touching anything else: a file that
+# isn't changed comes back byte-identical, and adding then removing a property gives the original bytes back.
+
+def objects(xfs):
+    """every object in the file, the root first, then depth first"""
+    out = []
+
+    def walk(obj):
+        out.append(obj)
+        for prop, items in zip(xfs.layouts[obj.layout].props, obj.values):
+            if prop.type in OBJECT_TYPES:
+                for item in items:
+                    if item is not None:
+                        walk(item)
+    if xfs.root is not None:
+        walk(xfs.root)
+    return out
+
+
+def prop_index(layout, name):
+    """index of the property `name` in a layout, or None"""
+    return next((k for k, p in enumerate(layout.props) if p.name == name), None)
+
+
+def get_items(xfs, obj, name):
+    """obj's items of the property `name` (a list, maybe empty), or None when its layout has no such property"""
+    k = prop_index(xfs.layouts[obj.layout], name)
+    return None if k is None else obj.values[k]
+
+
+def get_prop(xfs, obj, name):
+    """the Prop `name` of obj's layout, or None"""
+    k = prop_index(xfs.layouts[obj.layout], name)
+    return None if k is None else xfs.layouts[obj.layout].props[k]
+
+
+def set_items(xfs, obj, name, type, size, items, attr=0):
+    """Set obj's items of the property `name` (fixed-size types: a list of `size`-byte items; an empty list = item
+    count 0). A property obj's layout lacks is appended to the layout, after the others, and every other object of
+    that layout gets it with no items. An existing property must have the same type, size and attr. Returns the Prop."""
+    layout = xfs.layouts[obj.layout]
+    if type in OBJECT_TYPES or type in (T_STRING, T_RESOURCE):
+        raise XfsError(f"{name}: set_items handles fixed-size types only (got {type:#x})")
+    for item in items:
+        if len(item) != size:
+            raise XfsError(f"{name}: item of {len(item)} bytes, size {size}")
+    k = prop_index(layout, name)
+    if k is None:
+        prop = Prop(name, type, size, attr=attr)
+        layout.props.append(prop)
+        for other in objects(xfs):
+            if other.layout == obj.layout and other is not obj:
+                other.values.append([])
+        obj.values.append(list(items))
+        return prop
+    prop = layout.props[k]
+    if (prop.type, prop.size, prop.attr) != (type, size, attr):
+        raise XfsError(f"{name} is in the layout as type {prop.type:#x} size {prop.size} attr {prop.attr:#x}, "
+                       f"not type {type:#x} size {size} attr {attr:#x}")
+    obj.values[k] = list(items)
+    return prop
+
+
+def set_scalars(xfs, obj, name, type, values, attr=0):
+    """set_items for a SCALARS type from numbers (bools as 0 / 1): [] = item count 0"""
+    if type not in SCALARS:
+        raise XfsError(f"{name}: type {type:#x} isn't a scalar type")
+    size = struct.calcsize("<" + SCALARS[type])
+    prop = Prop(name, type, size, attr=attr)
+    return set_items(xfs, obj, name, type, size, [item_bytes(prop, "scalar", v) for v in values], attr)
+
+
+def get_scalars(xfs, obj, name):
+    """obj's items of the scalar property `name` as numbers, or None when its layout has no such property"""
+    prop = get_prop(xfs, obj, name)
+    if prop is None:
+        return None
+    return [item_value(prop, raw)[1] for raw in get_items(xfs, obj, name)]
+
+
+def remove_prop(xfs, layout_index, name):
+    """drop the property `name` from a layout and from every object of it; True if it was there"""
+    layout = xfs.layouts[layout_index]
+    k = prop_index(layout, name)
+    if k is None:
+        return False
+    del layout.props[k]
+    for obj in objects(xfs):
+        if obj.layout == layout_index:
+            del obj.values[k]
+    return True
+
+
 # ---- typed item values (for XML / editors) -------------------------------------------------------------------------
 
 def float_text(v):
