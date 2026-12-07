@@ -5,7 +5,7 @@ and by chains (`pl000_03.col`: the body capsules the coat collides with). Layout
 (Vibed/RE/chain_cnschain.md, chain test 0x438DB0); byte-exact on all 110 DX9 files:
 
 - header 0x10: magic, u16 version, u16 group count, u32 a, u32 b (-1 in the files). SE files (another layout)
-  are refused.
+  are refused by read(): read_se() converts them (a 16-byte name after each shape).
 - per group, 0x10: u32 shape count, u32 kind (cCollisionGroup.mKind, 0-6 in the files), u32 flags (1 attack,
   2 damage / hurt, 4 push, 8 grab, 0x20 friendly attack), u32 pad (-1), then the shapes, 0x40 each:
   0x00 u32 type (0 sphere: pos0 in bone0's frame; 3 capsule: pos0 in bone0's frame to pos1 in bone1's frame;
@@ -106,6 +106,56 @@ def read(data):
     if at != len(data):
         raise ColError(f"{len(data) - at} bytes after the last shape")
     return col
+
+
+SE_SHAPE_SIZE = 0x50
+DX9_UNK2 = 0xFFFFFFFF
+
+
+def layout(data):
+    """"dx9" or "se" by which shape size accounts for the whole file (both say version 2), else None"""
+    data = bytes(data)
+    if data[:4] != MAGIC or len(data) < HEADER.size:
+        return None
+    count = HEADER.unpack_from(data, 0)[2]
+    for name, size in (("dx9", SHAPE.size), ("se", SE_SHAPE_SIZE)):
+        at = HEADER.size
+        for _ in range(count):
+            if at + GROUP.size > len(data):
+                break
+            at += GROUP.size + size * GROUP.unpack_from(data, at)[0]
+        else:
+            if at == len(data):
+                return name
+    return None
+
+
+def read_se(data):
+    """A Special Edition `.col` (also version 2) as a DX9 one: (Col, [names of the shapes that have one]).
+
+    SE's shape is DX9's 0x40 bytes followed by a 16-byte name (empty and 0xCD-padded in every SE player file). Checked
+    2026-12-04 on SE Dante against DX9 Dante (pl006 / pl006Shl / wp002 / wp023, 408 shapes): every group header and
+    shape word equal except pos0.w / pos1.w (padding) and the last word, 0 in SE and -1 in DX9 (written as DX9's)."""
+    data = bytes(data)
+    if layout(data) != "se":
+        raise ColError("not a Special Edition collision shape file (its sizes don't fit 0x50-byte shapes)")
+    magic, version, count, a, b = HEADER.unpack_from(data, 0)
+    col, names = Col(version=version, a=a, b=b), []
+    at = HEADER.size
+    for _ in range(count):
+        n, kind, flags, pad = GROUP.unpack_from(data, at)
+        at += GROUP.size
+        group = Group(kind, flags, pad)
+        for _ in range(n):
+            shape = Shape.from_words(SHAPE.unpack_from(data, at))
+            shape.unk2 = DX9_UNK2
+            group.shapes.append(shape)
+            name = data[at + SHAPE.size:at + SE_SHAPE_SIZE].split(b"\0", 1)[0]
+            if name:
+                names.append(name.decode("latin-1"))
+            at += SE_SHAPE_SIZE
+        col.groups.append(group)
+    return col, names
 
 
 def write(col):
